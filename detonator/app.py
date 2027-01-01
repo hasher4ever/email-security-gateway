@@ -3,16 +3,20 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
+import ipaddress
 import os
+import socket
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 
 import structlog
 import tldextract
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
 structlog.configure(
@@ -101,6 +105,123 @@ def classify(initial_url: str, final_url: str, has_login_form: bool, loaded: boo
     return "clean"
 
 
+# ─── Auth & SSRF guard (DEV-6873) ─────────────────────────────────────
+
+CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
+
+
+class BlockedTargetError(ValueError):
+    """Raised when a URL resolves to or targets a non-public/internal address."""
+
+
+def get_api_token() -> str:
+    return os.environ.get("DETONATOR_API_TOKEN", "").strip()
+
+
+def validate_config() -> None:
+    """Fail closed at startup when DETONATOR_API_TOKEN is unset (DEV-6873)."""
+    if not get_api_token():
+        raise RuntimeError("DETONATOR_API_TOKEN must be set (fail-closed)")
+
+
+def verify_token(
+    x_detonator_token: Optional[str] = Header(default=None, alias="X-Detonator-Token"),
+) -> None:
+    expected = get_api_token()
+    if not expected or not x_detonator_token or not hmac.compare_digest(x_detonator_token, expected):
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+
+def is_ip_public(ip_str: str) -> bool:
+    """Return True only for globally routable public IPs."""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv4Address) and addr in CGNAT_NET:
+        return False
+    return bool(
+        addr.is_global
+        and not (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+            or addr.is_unspecified
+        )
+    )
+
+
+def is_blocked_hostname(host: str) -> bool:
+    h = host.strip().rstrip(".").lower()
+    if not h or h == "localhost":
+        return True
+    if any(h.endswith(suffix) for suffix in BLOCKED_HOST_SUFFIXES):
+        return True
+    if "." not in h:
+        return True
+    return False
+
+
+def validate_target_url(url: str, resolver: Optional[Callable[..., Any]] = None) -> None:
+    """Validate that url uses http(s) and resolves exclusively to public IPs."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise BlockedTargetError(f"unsupported scheme: {parsed.scheme or 'none'}")
+    hostname = parsed.hostname
+    if not hostname:
+        raise BlockedTargetError("missing hostname")
+
+    try:
+        ipaddress.ip_address(hostname)
+        is_literal = True
+    except ValueError:
+        is_literal = False
+
+    if is_literal:
+        if not is_ip_public(hostname):
+            raise BlockedTargetError(f"non-public IP literal: {hostname}")
+        return
+
+    if is_blocked_hostname(hostname):
+        raise BlockedTargetError(f"blocked internal hostname: {hostname}")
+
+    resolve_fn = resolver or state.dns_resolver
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = resolve_fn(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise BlockedTargetError(f"unresolvable hostname: {hostname}") from exc
+
+    if not infos:
+        raise BlockedTargetError(f"no addresses for hostname: {hostname}")
+
+    for info in infos:
+        ip_str = info[4][0]
+        if not is_ip_public(ip_str):
+            raise BlockedTargetError(f"hostname {hostname} resolved to non-public IP {ip_str}")
+
+
+def make_route_guard(resolver: Optional[Callable[..., Any]] = None):
+    """Playwright context.route handler blocking private/internal SSRF on every hop."""
+
+    async def _guard(route: Any) -> None:
+        req_url = route.request.url
+        try:
+            validate_target_url(req_url, resolver=resolver)
+        except BlockedTargetError as exc:
+            log.warning("ssrf_blocked", url=req_url, reason=str(exc))
+            await route.abort("blockedbyclient")
+            return
+        await route.continue_()
+
+    return _guard
+
+
 # ─── Renderer ─────────────────────────────────────────────────────────
 
 async def render(url: str) -> dict[str, Any]:
@@ -113,6 +234,7 @@ async def render(url: str) -> dict[str, Any]:
         browser = await p.chromium.launch(headless=True)
         try:
             context = await browser.new_context(user_agent=USER_AGENT)
+            await context.route("**/*", make_route_guard())
             page = await context.new_page()
             try:
                 await page.goto(url, timeout=TIMEOUT_SEC * 1000, wait_until="load")
@@ -241,6 +363,7 @@ def build_cache() -> Any:
 class AppState:
     cache: Any = None
     renderer: Callable[[str], Any] = render
+    dns_resolver: Callable[..., Any] = staticmethod(socket.getaddrinfo)
 
 
 state = AppState()
@@ -248,6 +371,7 @@ state = AppState()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_config()
     state.cache = build_cache()
     if state.cache is not None:
         await state.cache.open()
@@ -265,10 +389,14 @@ async def healthz() -> dict[str, str]:
 
 
 @app.post("/scan", response_model=ScanResponse)
-async def scan(req: ScanRequest) -> ScanResponse:
+async def scan(req: ScanRequest, _: None = Depends(verify_token)) -> ScanResponse:
     url = req.url
     if not url or not url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="invalid url")
+    try:
+        validate_target_url(url)
+    except BlockedTargetError as exc:
+        raise HTTPException(status_code=400, detail=f"blocked target: {exc}")
 
     h = url_hash(url)
     started = time.monotonic()
@@ -327,8 +455,9 @@ async def scan(req: ScanRequest) -> ScanResponse:
 
 if __name__ == "__main__":
     import uvicorn
+    validate_config()
     uvicorn.run(
         "app:app",
-        host="0.0.0.0",
+        host=os.environ.get("HOST", "127.0.0.1"),
         port=int(os.environ.get("PORT", "7000")),
     )

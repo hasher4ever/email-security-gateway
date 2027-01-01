@@ -37,14 +37,45 @@ export type SimCampaign = {
 
 export type SimResponse = { campaigns: SimCampaign[] };
 
+const TOKEN_STORAGE_KEY = "esg_admin_token";
+
+export function getAdminToken(): string {
+  if (typeof window !== "undefined") {
+    const stored = window.sessionStorage.getItem(TOKEN_STORAGE_KEY);
+    if (stored) return stored;
+  }
+  const envToken = (import.meta as { env?: Record<string, string | undefined> }).env
+    ?.VITE_ADMIN_API_TOKEN;
+  return envToken ?? "";
+}
+
+export function setAdminToken(token: string): void {
+  if (typeof window === "undefined") return;
+  const trimmed = token.trim();
+  if (trimmed) {
+    window.sessionStorage.setItem(TOKEN_STORAGE_KEY, trimmed);
+  } else {
+    window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  }
+}
+
+function authHeaders(): HeadersInit {
+  const token = getAdminToken().trim();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
 export async function fetchQuarantine(page: number, pageSize = 50): Promise<QuarantineResponse> {
-  const r = await fetch(`/api/quarantine?page=${page}&pageSize=${pageSize}`);
+  const r = await fetch(`/api/quarantine?page=${page}&pageSize=${pageSize}`, {
+    headers: authHeaders(),
+  });
   if (!r.ok) throw new Error(`quarantine: HTTP ${r.status}`);
   return r.json();
 }
 
 export async function fetchSim(): Promise<SimResponse> {
-  const r = await fetch("/api/sim");
+  const r = await fetch("/api/sim", {
+    headers: authHeaders(),
+  });
   if (!r.ok) throw new Error(`sim: HTTP ${r.status}`);
   return r.json();
 }
