@@ -41,6 +41,13 @@ class InMemoryCache:
         }
 
 
+TEST_DETONATOR_TOKEN = "test-detonator-token"
+
+
+def _public_dns_stub(host, port, *args, **kwargs):
+    return [(2, 1, 6, "", ("93.184.216.34", port or 80))]
+
+
 @pytest.fixture
 def cache() -> InMemoryCache:
     return InMemoryCache()
@@ -48,6 +55,8 @@ def cache() -> InMemoryCache:
 
 @pytest.fixture
 def client(cache, monkeypatch):
+    monkeypatch.setenv("DETONATOR_API_TOKEN", TEST_DETONATOR_TOKEN)
     monkeypatch.setattr(app_module, "build_cache", lambda: cache)
-    with TestClient(app_module.app) as c:
+    monkeypatch.setattr(app_module.state, "dns_resolver", _public_dns_stub)
+    with TestClient(app_module.app, headers={"X-Detonator-Token": TEST_DETONATOR_TOKEN}) as c:
         yield c

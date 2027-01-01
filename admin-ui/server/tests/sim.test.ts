@@ -6,6 +6,9 @@ function dbReturning(rows: any[]) {
   return { query: async () => ({ rows }) };
 }
 
+const TEST_TOKEN = "test-admin-token";
+const AUTH_HEADER = { Authorization: `Bearer ${TEST_TOKEN}` };
+
 describe("/api/sim", () => {
   it("aggregates counts and computes click rate", async () => {
     const db = dbReturning([
@@ -33,7 +36,9 @@ describe("/api/sim", () => {
       },
     ]);
 
-    const res = await request(buildApp(db)).get("/api/sim");
+    const res = await request(buildApp(db, { adminToken: TEST_TOKEN }))
+      .get("/api/sim")
+      .set(AUTH_HEADER);
     expect(res.status).toBe(200);
     const [c1, c2] = res.body.campaigns;
     expect(c1.sent).toBe(100);
@@ -61,7 +66,9 @@ describe("/api/sim", () => {
         reported: "0",
       },
     ]);
-    const res = await request(buildApp(db)).get("/api/sim");
+    const res = await request(buildApp(db, { adminToken: TEST_TOKEN }))
+      .get("/api/sim")
+      .set(AUTH_HEADER);
     expect(res.body.campaigns[0].click_rate).toBe(33.3);
   });
 });

@@ -5,6 +5,7 @@ local rspamd_logger = require "rspamd_logger"
 local rspamd_util = require "rspamd_util"
 
 local DETONATOR_URL = os.getenv("DETONATOR_URL") or "http://detonator:7000"
+local DETONATOR_API_TOKEN = os.getenv("DETONATOR_API_TOKEN") or ""
 local TIMEOUT = tonumber(os.getenv("DETONATOR_TIMEOUT_SEC") or "30")
 
 local function should_detonate(url)
@@ -32,7 +33,10 @@ rspamd_config.URL_DETONATION = {
                     method = "POST",
                     body = body,
                     timeout = TIMEOUT,
-                    headers = {["Content-Type"]="application/json"},
+                    headers = {
+                        ["Content-Type"] = "application/json",
+                        ["X-Detonator-Token"] = DETONATOR_API_TOKEN,
+                    },
                 })
                 if not err and response and response.code == 200 then
                     local ok, parsed = pcall(rspamd_util.parse_json, response.content)
